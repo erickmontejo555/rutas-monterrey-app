@@ -3,6 +3,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:latlong2/latlong.dart';
 
 void main() {
@@ -57,81 +58,113 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
     super.dispose();
   }
 
+  LatLng? _ubicacionUsuario;
+  bool _cargandoUbicacion = false;
+
   Future<void> cargarDetalleRuta(int rutaId) async {
     setState(() {
       rutaSeleccionadaId = rutaId;
       cargandoRuta = true;
     });
-
     try {
-      final res = await http.get(
-        Uri.parse('$apiBaseUrl/rutas/$rutaId/parada'),
-      );
-
+      final res = await http.get(Uri.parse('$apiBaseUrl/rutas/$rutaId/parada'));
       if (res.statusCode == 200) {
-        final Map<String, dynamic> detalle =
-            jsonDecode(res.body) as Map<String, dynamic>;
-        final List<dynamic> paradasJson =
-            (detalle['paradas'] as List<dynamic>?) ?? [];
-
-        final List<Map<String, dynamic>> paradasValidas = paradasJson
-            .whereType<Map<String, dynamic>>()
+        await _guardarCacheJson('cache_paradas_$rutaId', res.body);
+        final detalle = jsonDecode(res.body) as Map<String, dynamic>;
+        final paradasJson = (detalle['paradas'] as List<dynamic>?) ?? [];
+        final paradasValidas = paradasJson
+            .whereType()
+            .map((e) => Map<String, dynamic>.from(e))
             .where((item) => item['latitud'] != null && item['longitud'] != null)
             .toList()
-          ..sort((a, b) {
-            final int idA = (a['id'] as num?)?.toInt() ?? 0;
-            final int idB = (b['id'] as num?)?.toInt() ?? 0;
-            return idA.compareTo(idB);
-          });
-
-        final List<LatLng> puntos = paradasValidas
-            .map((map) => LatLng(
-                  (map['latitud'] as num).toDouble(),
-                  (map['longitud'] as num).toDouble(),
-                ))
+          ..sort((a, b) => ((a['id'] as num?)?.toInt() ?? 0).compareTo((b['id'] as num?)?.toInt() ?? 0));
+        final puntos = paradasValidas
+            .map((p) => LatLng((p['latitud'] as num).toDouble(), (p['longitud'] as num).toDouble()))
             .toList();
-
         if (!mounted) return;
         setState(() {
-          puntosRutaSeleccionada = puntos;
           paradasRutaSeleccionada = paradasValidas;
+          puntosRutaSeleccionada = puntos;
           cargandoRuta = false;
         });
-
-        if (puntos.isNotEmpty) {
-          _mapController.move(puntos.first, 14.0);
-        }
+        if (puntos.isNotEmpty) _mapController.move(puntos.first, 14.0);
       } else {
+        final cached = await _leerCacheJson('cache_paradas_$rutaId');
+        if (cached != null && mounted) {
+          final detalle = jsonDecode(cached) as Map<String, dynamic>;
+          final paradasJson = (detalle['paradas'] as List<dynamic>?) ?? [];
+          final paradasValidas = paradasJson
+              .whereType()
+              .where((item) => item['latitud'] != null && item['longitud'] != null)
+              .toList()
+            ..sort((a, b) => ((a['id'] as num?)?.toInt() ?? 0).compareTo((b['id'] as num?)?.toInt() ?? 0));
+          final puntos = paradasValidas
+              .map((p) => LatLng((p['latitud'] as num).toDouble(), (p['longitud'] as num).toDouble()))
+              .toList();
+          setState(() {
+            paradasRutaSeleccionada = paradasValidas;
+            puntosRutaSeleccionada = puntos;
+            cargandoRuta = false;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Mostrando paradas guardadas')),
+          );
+          return;
+        }
         if (!mounted) return;
-        setState(() {
-          cargandoRuta = false;
-        });
+        setState(() { cargandoRuta = false; });
       }
     } catch (_) {
+      final cached = await _leerCacheJson('cache_paradas_$rutaId');
+      if (cached != null && mounted) {
+        final detalle = jsonDecode(cached) as Map<String, dynamic>;
+        final paradasJson = (detalle['paradas'] as List<dynamic>?) ?? [];
+        final paradasValidas = paradasJson
+            .whereType()
+            .where((item) => item['latitud'] != null && item['longitud'] != null)
+            .toList()
+          ..sort((a, b) => ((a['id'] as num?)?.toInt() ?? 0).compareTo((b['id'] as num?)?.toInt() ?? 0));
+        final puntos = paradasValidas
+            .map((p) => LatLng((p['latitud'] as num).toDouble(), (p['longitud'] as num).toDouble()))
+            .toList();
+        setState(() {
+          paradasRutaSeleccionada = paradasValidas;
+          puntosRutaSeleccionada = puntos;
+          cargandoRuta = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Sin conexi\u00f3n: usando cach\u00e9 de paradas')),
+        );
+        return;
+      }
       if (!mounted) return;
-      setState(() {
-        cargandoRuta = false;
-      });
+      setState(() { cargandoRuta = false; });
     }
   }
-  Future<void> cargarRutas() async {
-    setState(() {
-      cargando = true;
-      errorMsg = null;
-    });
 
+  Future<void> cargarRutas() async {
+    setState(() { cargando = true; errorMsg = null; });
     try {
       final res = await http.get(Uri.parse('$apiBaseUrl/rutas/'));
       if (res.statusCode == 200) {
-        final Map<String, dynamic> cuerpo =
-            jsonDecode(res.body) as Map<String, dynamic>;
-        final List<dynamic> data = (cuerpo['rutas'] as List<dynamic>?) ?? [];
+        await _guardarCacheJson('cache_rutas_lista', res.body);
+        final cuerpo = jsonDecode(res.body) as Map<String, dynamic>;
+        final data = (cuerpo['rutas'] as List<dynamic>?) ?? [];
         if (!mounted) return;
-        setState(() {
-          rutas = data;
-          cargando = false;
-        });
-      } else{
+        setState(() { rutas = data; cargando = false; });
+      } else {
+        final cached = await _leerCacheJson('cache_rutas_lista');
+        if (cached != null && mounted) {
+          final decoded = jsonDecode(cached);
+          final data = decoded is Map
+              ? ((decoded['rutas'] as List<dynamic>?) ?? [])
+              : (decoded as List<dynamic>);
+          setState(() { rutas = data; cargando = false; errorMsg = null; });
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Mostrando rutas guardadas')),
+          );
+          return;
+        }
         if (!mounted) return;
         setState(() {
           cargando = false;
@@ -139,6 +172,18 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
         });
       }
     } catch (e) {
+      final cached = await _leerCacheJson('cache_rutas_lista');
+      if (cached != null && mounted) {
+        final decoded = jsonDecode(cached);
+        final data = decoded is Map
+            ? ((decoded['rutas'] as List<dynamic>?) ?? [])
+            : (decoded as List<dynamic>);
+        setState(() { rutas = data; cargando = false; errorMsg = null; });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Sin conexi\u00f3n: usando rutas en cach\u00e9')),
+        );
+        return;
+      }
       if (!mounted) return;
       setState(() {
         cargando = false;
@@ -146,9 +191,6 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
       });
     }
   }
-  LatLng? _ubicacionUsuario;
-  bool _cargandoUbicacion = false;
-
   Future<void> _obtenerUbicacionUsuario({bool centrarMapa = true}) async {
     setState(() {
       _cargandoUbicacion = true;
@@ -162,7 +204,7 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
           _cargandoUbicacion = false;
         });
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Activa el GPS / ubicaciÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â³n del telÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â©fono')),
+          const SnackBar(content: Text('Activa el GPS / ubicación del teléfono')),
         );
         return;
       }
@@ -179,7 +221,7 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
           _cargandoUbicacion = false;
         });
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Permiso de ubicaciÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â³n denegado')),
+          const SnackBar(content: Text('Permiso de ubicación denegado')),
         );
         return;
       }
@@ -209,7 +251,7 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
         _cargandoUbicacion = false;
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('No se pudo obtener ubicaciÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â³n: $e')),
+        SnackBar(content: Text('No se pudo obtener ubicación: $e')),
       );
     }
   }
@@ -465,5 +507,15 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
            : const Icon(Icons.my_location),
       ),  
     );
+  }
+
+  Future<void> _guardarCacheJson(String clave, String cuerpo) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(clave, cuerpo);
+  }
+
+  Future<String?> _leerCacheJson(String clave) async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(clave);
   }
 }
