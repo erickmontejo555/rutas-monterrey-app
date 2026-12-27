@@ -44,6 +44,11 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
   final MapController _mapController = MapController();
   final TextEditingController _busquedaController = TextEditingController();
   String _textoBusqueda = '';
+  bool _usandoCacheRutas = false;
+  String? _ultimaSyncRutas;
+  bool _usandoCacheParadas = false;
+  String? _ultimaSyncParadas;
+  bool _avisoTilesSinRed = false;
 
   @override
   void initState() {
@@ -67,9 +72,10 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
       cargandoRuta = true;
     });
     try {
-      final res = await http.get(Uri.parse('$apiBaseUrl/rutas/$rutaId/parada'));
+      final res = await http.get(Uri.parse('$apiBaseUrl/rutas/$rutaId/parada'))
+          .timeout(const Duration(seconds: 10));
       if (res.statusCode == 200) {
-        await _guardarCacheJson('cache_paradas_$rutaId', res.body);
+        await _guardarCacheConTimestamp('cache_paradas_$rutaId', res.body);
         final detalle = jsonDecode(res.body) as Map<String, dynamic>;
         final paradasJson = (detalle['paradas'] as List<dynamic>?) ?? [];
         final paradasValidas = paradasJson
@@ -86,12 +92,14 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
           paradasRutaSeleccionada = paradasValidas;
           puntosRutaSeleccionada = puntos;
           cargandoRuta = false;
+          _usandoCacheParadas = false;
+          _ultimaSyncParadas = DateTime.now().toIso8601String();
         });
         if (puntos.isNotEmpty) _mapController.move(puntos.first, 14.0);
       } else {
-        final cached = await _leerCacheJson('cache_paradas_$rutaId');
-        if (cached != null && mounted) {
-          final detalle = jsonDecode(cached) as Map<String, dynamic>;
+        final cached = await _leerCacheConTimestamp('cache_paradas_$rutaId');
+        if (cached.json != null && mounted) {
+          final detalle = jsonDecode(cached.json!) as Map<String, dynamic>;
           final paradasJson = (detalle['paradas'] as List<dynamic>?) ?? [];
           final paradasValidas = paradasJson
               .whereType()
@@ -105,6 +113,8 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
             paradasRutaSeleccionada = paradasValidas;
             puntosRutaSeleccionada = puntos;
             cargandoRuta = false;
+            _usandoCacheParadas = true;
+            _ultimaSyncParadas = cached.ts;
           });
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Mostrando paradas guardadas')),
@@ -145,21 +155,22 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
   Future<void> cargarRutas() async {
     setState(() { cargando = true; errorMsg = null; });
     try {
-      final res = await http.get(Uri.parse('$apiBaseUrl/rutas/'));
+      final res = await http.get(Uri.parse('$apiBaseUrl/rutas/'))
+          .timeout(const Duration(seconds: 10));
       if (res.statusCode == 200) {
-        await _guardarCacheJson('cache_rutas_lista', res.body);
+        await _guardarCacheConTimestamp('cache_rutas_lista', res.body);
         final cuerpo = jsonDecode(res.body) as Map<String, dynamic>;
         final data = (cuerpo['rutas'] as List<dynamic>?) ?? [];
         if (!mounted) return;
-        setState(() { rutas = data; cargando = false; });
+        setState(() { rutas = data; cargando = false; _usandoCacheRutas = false; _ultimaSyncRutas = DateTime.now().toIso8601String(); });
       } else {
-        final cached = await _leerCacheJson('cache_rutas_lista');
-        if (cached != null && mounted) {
-          final decoded = jsonDecode(cached);
+        final cached = await _leerCacheConTimestamp('cache_rutas_lista');
+        if (cached.json != null && mounted) {
+          final decoded = jsonDecode(cached.json!);
           final data = decoded is Map
               ? ((decoded['rutas'] as List<dynamic>?) ?? [])
               : (decoded as List<dynamic>);
-          setState(() { rutas = data; cargando = false; errorMsg = null; });
+          setState(() { rutas = data; cargando = false; errorMsg = null; _usandoCacheRutas = true; _ultimaSyncRutas = cached.ts; });
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Mostrando rutas guardadas')),
           );
@@ -172,13 +183,13 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
         });
       }
     } catch (e) {
-      final cached = await _leerCacheJson('cache_rutas_lista');
-      if (cached != null && mounted) {
-        final decoded = jsonDecode(cached);
+      final cached = await _leerCacheConTimestamp('cache_rutas_lista');
+      if (cached.json != null && mounted) {
+        final decoded = jsonDecode(cached.json!);
         final data = decoded is Map
             ? ((decoded['rutas'] as List<dynamic>?) ?? [])
             : (decoded as List<dynamic>);
-        setState(() { rutas = data; cargando = false; errorMsg = null; });
+        setState(() { rutas = data; cargando = false; errorMsg = null; _usandoCacheRutas = true; _ultimaSyncRutas = cached.ts; });
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Sin conexi\u00f3n: usando rutas en cach\u00e9')),
         );
@@ -267,17 +278,31 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
       ),
       body: Column(
         children: [
-          Expanded(
-            child: FlutterMap(
-              mapController: _mapController,
-              options: const MapOptions(
-                initialCenter: monterreyCenter,
-                initialZoom: 12,
+          if (_usandoCacheRutas || _usandoCacheParadas)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Text(
+                'Modo sin conexión · Última sync: ${(_ultimaSyncParadas ?? _ultimaSyncRutas) ?? 'sin fecha'}',
+                style: const TextStyle(fontSize: 12),
               ),
+            ),
+          Expanded(
+            child: Stack(
+              children: [
+                FlutterMap(
+                  mapController: _mapController,
+                  options: const MapOptions(
+                    initialCenter: monterreyCenter,
+                    initialZoom: 12,
+                  ),
               children: [
                 TileLayer(
                   urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                   userAgentPackageName: 'com.example.rutas_monterrey_app',
+                  errorTileCallback: (tile, error, stackTrace) {
+                    if (!mounted || _avisoTilesSinRed) return;
+                    setState(() => _avisoTilesSinRed = true);
+                  },
                 ),
                 if (puntosRutaSeleccionada.length >= 2)
                   PolylineLayer(
@@ -363,11 +388,40 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
                         ),
                       ],
                     ),
+                 ],
+                ), 
+                if (_avisoTilesSinRed)
+                  Positioned(
+                    top: 12,
+                    left: 12,
+                    right: 12,
+                    child: Material(
+                      color: Colors.black87,
+                      borderRadius: BorderRadius.circular(8),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        child: Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                'Sin conexión para descargar mapas; se muestran rutas y paradas guardadas.',
+                                style: TextStyle(color: Colors.white, fontSize: 12),
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.close, color: Colors.white, size: 18),
+                              onPressed: () => setState(() => _avisoTilesSinRed = false),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),     
               ],
             ),
           ),
           if (cargandoRuta) const LinearProgressIndicator(minHeight: 3),
-
+ 
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
             child: TextField(
@@ -509,9 +563,18 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
     );
   }
 
-  Future<void> _guardarCacheJson(String clave, String cuerpo) async {
+  Future<void> _guardarCacheConTimestamp(String clave, String cuerpo) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(clave, cuerpo);
+    await prefs.setString('${clave}_ts', DateTime.now().toIso8601String());
+  }
+
+  Future<({String? json, String? ts})> _leerCacheConTimestamp(String clave) async {
+    final prefs = await SharedPreferences.getInstance();
+    return (
+      json: prefs.getString(clave),
+      ts: prefs.getString('${clave}_ts'),
+    );
   }
 
   Future<String?> _leerCacheJson(String clave) async {
