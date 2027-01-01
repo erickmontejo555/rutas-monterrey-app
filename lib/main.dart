@@ -5,6 +5,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:latlong2/latlong.dart';
+import 'dart:math';
 
 void main() {
   runApp(const RutasMonterreyApp());
@@ -49,11 +50,14 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
   bool _usandoCacheParadas = false;
   String? _ultimaSyncParadas;
   bool _avisoTilesSinRed = false;
+  bool _errorSinCache = false;
+  String _mensajeEstado = '';
 
   @override
   void initState() {
     super.initState();
     cargarRutas();
+    _cargarFavoritas();
     _obtenerUbicacionUsuario(centrarMapa: false);
   }
 
@@ -70,12 +74,15 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
     setState(() {
       rutaSeleccionadaId = rutaId;
       cargandoRuta = true;
+      _errorSinCache = false;
+      _mensajeEstado = '';
+
     });
     try {
       final res = await http.get(Uri.parse('$apiBaseUrl/rutas/$rutaId/parada'))
           .timeout(const Duration(seconds: 10));
       if (res.statusCode == 200) {
-        await _guardarCacheConTimestamp('cache_paradas_$rutaId', res.body);
+        await _guardarDetalleRutaCache(rutaId.toString(), res.body);
         final detalle = jsonDecode(res.body) as Map<String, dynamic>;
         final paradasJson = (detalle['paradas'] as List<dynamic>?) ?? [];
         final paradasValidas = paradasJson
@@ -97,7 +104,7 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
         });
         if (puntos.isNotEmpty) _mapController.move(puntos.first, 14.0);
       } else {
-        final cached = await _leerCacheConTimestamp('cache_paradas_$rutaId');
+        final cached = await _leerDetalleRutaCache(rutaId.toString());
         if (cached.json != null && mounted) {
           final detalle = jsonDecode(cached.json!) as Map<String, dynamic>;
           final paradasJson = (detalle['paradas'] as List<dynamic>?) ?? [];
@@ -122,12 +129,17 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
           return;
         }
         if (!mounted) return;
-        setState(() { cargandoRuta = false; });
+        setState(() {
+           cargandoRuta = false;
+           _errorSinCache = true;
+           _mensajeEstado = 'No se pudo cargar la ruta ni hay respaldo guardado.';
+         });
       }
     } catch (_) {
-      final cached = await _leerCacheJson('cache_paradas_$rutaId');
-      if (cached != null && mounted) {
-        final detalle = jsonDecode(cached) as Map<String, dynamic>;
+      final cached = await _leerDetalleRutaCache(rutaId.toString());
+      final jsonCache = cached.json;
+      if (jsonCache != null && mounted) {
+        final detalle = jsonDecode(jsonCache) as Map<String, dynamic>;
         final paradasJson = (detalle['paradas'] as List<dynamic>?) ?? [];
         final paradasValidas = paradasJson
             .whereType()
@@ -141,14 +153,20 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
           paradasRutaSeleccionada = paradasValidas;
           puntosRutaSeleccionada = puntos;
           cargandoRuta = false;
+          _usandoCacheParadas = true;
+          _ultimaSyncParadas = cached.ts;
         });
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Sin conexi\u00f3n: usando cach\u00e9 de paradas')),
+          const SnackBar(content: Text('Sin conexión: usando caché de paradas')),
         );
         return;
       }
       if (!mounted) return;
-      setState(() { cargandoRuta = false; });
+      setState(() {
+        cargandoRuta = false;
+        _errorSinCache = true;
+        _mensajeEstado = 'Sin conexión y sin respaldo guardado para esta ruta.';
+       });
     }
   }
 
@@ -273,7 +291,13 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
       appBar: AppBar(
         title: const Text('Rutas Monterrey'),
         actions: [
-          IconButton(onPressed: cargarRutas, icon: const Icon(Icons.refresh)),
+          IconButton(
+            onPressed: () {
+              setState(() => _avisoTilesSinRed = false);
+              cargarRutas ();
+            },
+            icon: const Icon(Icons.refresh),
+          ),
         ],
       ),
       body: Column(
@@ -286,6 +310,39 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
                 style: const TextStyle(fontSize: 12),
               ),
             ),
+          if (_errorSinCache && _mensajeEstado.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _mensajeEstado,
+                      style: const TextStyle(fontSize: 12, color: Colors.redAccent),
+                    ),
+                  ),
+                  if (rutaSeleccionadaId != null)
+                    TextButton(
+                      onPressed: () => cargarDetalleRuta(rutaSeleccionadaId!),
+                      child: const Text('Reintentar'),
+                    ),
+             ],
+          ),
+        ),
+          Builder(
+            builder: (context) {
+              final cercana = _paradaMasCercana();
+              if (cercana == null) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                child: Text(
+                  'Parada más cercana: ${cercana.parada['nombre'] ?? 'Parada'} · '
+                  '${cercana.metros >= 1000 ? '${(cercana.metros / 1000).toStringAsFixed(1)} km' : '${cercana.metros.round()} m'}',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              );
+            },
+          ),
           Expanded(
             child: Stack(
               children: [
@@ -412,6 +469,22 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
                               icon: const Icon(Icons.close, color: Colors.white, size: 18),
                               onPressed: () => setState(() => _avisoTilesSinRed = false),
                             ),
+                          if (_ubicacionUsuario != null)
+                            Positioned(
+                              right: 12,
+                              bottom: 16,
+                              child: FloatingActionButton.small(
+                                onPressed: () {
+                                 _mapController.move(_ubicacionUsuario!, 15);
+                              },
+                              child: const Icon(Icons.my_location),
+                            ),
+                          ), 
+
+                            IconButton(
+                              icon: const Icon(Icons.close, color: Colors.white, size: 18),
+                              onPressed: () => setState(() => _avisoTilesSinRed = false),
+                            ),
                           ],
                         ),
                       ),
@@ -421,13 +494,12 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
             ),
           ),
           if (cargandoRuta) const LinearProgressIndicator(minHeight: 3),
- 
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
             child: TextField(
               controller: _busquedaController,
               decoration: InputDecoration(
-                hintText: 'Buscar ruta por nombre o destino...',
+                hintText: 'Buscar ruta (ej. Apodaca, Centro)...',
                 prefixIcon: const Icon(Icons.search),
                 suffixIcon: _textoBusqueda.isNotEmpty
                     ? IconButton(
@@ -444,9 +516,7 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
                 ),
               ),
               onChanged: (valor) {
-                setState(() {
-                  _textoBusqueda = valor.trim().toLowerCase();
-                });
+                setState(() => _textoBusqueda = valor.trim().toLowerCase());
               },
             ),
           ),
@@ -476,6 +546,8 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
                         rutaSeleccionadaId = null;
                         puntosRutaSeleccionada = [];
                         paradasRutaSeleccionada = [];
+                        _errorSinCache = false;
+                        _mensajeEstado = '';
                       });
                     },
                     child: const Text('Limpiar'),
@@ -496,6 +568,19 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
                       return nombre.contains(_textoBusqueda) ||
                           desc.contains(_textoBusqueda);
                     }).toList();
+                    final List<dynamic> rutasOrdenadas = List<dynamic>.from(rutasFiltradas)
+                      ..sort((a, b) {
+                        final mapA = a as Map<String, dynamic>;
+                        final mapB = b as Map<String, dynamic>;
+                        final idA = (mapA['id'] as num?)?.toInt() ?? -1;
+                        final idB = (mapB['id'] as num?)?.toInt() ?? -1;
+                        final favA = _rutasFavoritas.contains(idA) ? 0 : 1;
+                        final favB = _rutasFavoritas.contains(idB) ? 0 : 1;
+                        if (favA != favB) return favA.compareTo(favB);
+                        final nomA = (mapA['nombre_ruta'] ?? '').toString().toLowerCase();
+                        final nomB = (mapB['nombre_ruta'] ?? '').toString().toLowerCase();
+                        return nomA.compareTo(nomB);
+                      });
 
               return Container(
                 padding: const EdgeInsets.all(12),
@@ -515,9 +600,9 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
                                ),
                               )
                             : ListView.builder(
-                                itemCount: rutasFiltradas.length,
+                                itemCount: rutasOrdenadas.length,
                                 itemBuilder: (context, index) {
-                                  final ruta = rutasFiltradas[index]
+                                  final ruta = rutasOrdenadas[index]
                                       as Map<String, dynamic>;
                                   final int id = ruta['id'] as int;
                                   final String nombre =
@@ -528,14 +613,26 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
                                           'Sin descripcion';
                                   final bool seleccionada =
                                       rutaSeleccionadaId == id;
+                                  final int rutaId = (ruta['id'] as num).toInt();
+                                  final bool esFavorita = _rutasFavoritas.contains(rutaId);
 
                                   return ListTile(
                                     selected: seleccionada,
                                     title: Text(nombre),
                                     subtitle: Text(descripcion),
-                                    trailing: seleccionada
-                                        ? const Icon(Icons.check_circle)
-                                        : null,
+                                    trailing: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        IconButton(
+                                          icon: Icon(
+                                            esFavorita ? Icons.star : Icons.star_border,
+                                            color: esFavorita ? Colors.amber : null,
+                                          ),
+                                          onPressed: () => _alternarFavorita(id),
+                                        ),
+                                        if (seleccionada) const Icon(Icons.check_circle),
+                                      ],
+                                    ),                                       
                                     onTap: () {
                                       cargarDetalleRuta(id);
                                     },
@@ -577,8 +674,75 @@ class _MapaRutasScreenState extends State<MapaRutasScreen> {
     );
   }
 
-  Future<String?> _leerCacheJson(String clave) async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(clave);
+  String _claveCacheRuta(String rutaId) => 'cache_ruta_detalle_$rutaId';
+
+  Future<void> _guardarDetalleRutaCache(String rutaId, String jsonBody) async {
+    await _guardarCacheConTimestamp(_claveCacheRuta(rutaId), jsonBody);
+  }
+
+  Future<({String? json, String? ts})> _leerDetalleRutaCache(String rutaId) async {
+    return _leerCacheConTimestamp(_claveCacheRuta(rutaId));
+  }
+
+Set<int> _rutasFavoritas = <int>{};
+static const String _claveFavoritas = 'rutas_favoritas_ids';
+
+Future<void> _cargarFavoritas() async {
+  final prefs = await SharedPreferences.getInstance();
+  final guardadas = prefs.getStringList(_claveFavoritas) ?? <String>[];
+  if (!mounted) return;
+  setState(() {
+    _rutasFavoritas = guardadas.map(int.tryParse).whereType<int>().toSet();
+  });
+}
+
+Future<void> _alternarFavorita(int rutaId) async {
+  final prefs = await SharedPreferences.getInstance();
+  setState(() {
+    if (_rutasFavoritas.contains(rutaId)) {
+      _rutasFavoritas.remove(rutaId);
+    } else {
+      _rutasFavoritas.add(rutaId);
+    }
+  });
+  await prefs.setStringList(
+    _claveFavoritas,
+    _rutasFavoritas.map((id) => id.toString()).toList(),
+  );
+ }
+
+ double _distanciaMetros(LatLng a, LatLng b) {
+    const double radioTierra = 6371000.0;
+    final double dLat = (b.latitude - a.latitude) * (pi / 180.0);
+    final double dLon = (b.longitude - a.longitude) * (pi / 180.0);
+    final double lat1 = a.latitude * (pi / 180.0);
+    final double lat2 = b.latitude * (pi / 180.0);
+
+    final double h = pow(sin(dLat / 2), 2) +
+        cos(lat1) * cos(lat2) * pow(sin(dLon / 2), 2);
+    return 2 * radioTierra * asin(sqrt(h.clamp(0.0, 1.0)));
+  }
+
+  ({Map<String, dynamic> parada, double metros})? _paradaMasCercana() {
+    final origen = _ubicacionUsuario;
+    if (origen == null || paradasRutaSeleccionada.isEmpty) return null;
+
+    Map<String, dynamic>? mejorParada;
+    double mejorDistancia = double.infinity;
+
+    for (final parada in paradasRutaSeleccionada) {
+      final lat = (parada['latitud'] as num?)?.toDouble();
+      final lon = (parada['longitud'] as num?)?.toDouble();
+      if (lat == null || lon == null) continue;
+
+      final d = _distanciaMetros(origen, LatLng(lat, lon));
+      if (d < mejorDistancia) {
+        mejorDistancia = d;
+        mejorParada = parada;
+      }
+    }
+
+    if (mejorParada == null) return null;
+    return (parada: mejorParada, metros: mejorDistancia);
   }
 }
